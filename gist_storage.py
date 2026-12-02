@@ -153,18 +153,19 @@ def _parse_csv(text: str) -> list[dict]:
 
 
 def _merge_csv(local_text: str, remote_text: str) -> str:
-    """Union local and remote rows keyed by (timestamp, name, tag) — keeps
-    every distinct refresh recorded by any client. Stable ordering by
-    timestamp."""
+    """Union local and remote rows keyed by (timestamp, name, tag, queue_type)
+    — one summoner can have both a Solo and a Flex row at the same timestamp,
+    so queue_type must be part of the dedup key. Stable ordering by timestamp."""
     local_rows = _parse_csv(local_text)
     remote_rows = _parse_csv(remote_text)
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
     merged: list[dict] = []
     for r in local_rows + remote_rows:
         key = (
             r.get("timestamp", ""),
             r.get("name", ""),
             r.get("tag", ""),
+            r.get("queue_type", ""),
         )
         if key in seen:
             continue

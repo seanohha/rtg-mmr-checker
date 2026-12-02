@@ -29,12 +29,25 @@ except ImportError:
     fetch_live_status = None  # type: ignore
 from blitz_stats import BLITZ_HEADERS
 import gist_storage
-from history import append_record, group_by_summoner, read_history
+from history import (
+    append_record,
+    group_by_summoner,
+    group_by_summoner_queue,
+    read_history,
+)
 from mmr_fetcher import DEFAULT_HEADERS, fetch_mmr_with_fallback
 
 ROOT = Path(__file__).parent
 CONFIG_PATH = ROOT / "config.json"
 DEEPLOL_STATS_PATH = ROOT / "deeplol_stats.json"
+
+# Both queues we now track per summoner, regardless of what config.json says.
+QUEUE_TYPES = ["Ranked Solo", "Ranked Flex"]
+QUEUE_LABEL = {"Ranked Solo": "솔로", "Ranked Flex": "자유"}
+QUEUE_SHORT = {"Ranked Solo": "SOLO", "Ranked Flex": "FLEX"}
+# Plotly dash style per queue so same-color lines (same summoner) stay
+# distinguishable in the combined chart.
+QUEUE_DASH = {"Ranked Solo": "solid", "Ranked Flex": "dash"}
 
 PALETTE = [
     "#f59e0b", "#3b82f6", "#10b981", "#ef4444", "#a855f7",
@@ -132,10 +145,10 @@ def get_summoners() -> list[dict]:
 
 
 def fetch_one_sync(summoner: dict, with_mmr: bool = True):
-    """Fetch deeplol info (always) + optionally MMR. Returns (mmr_result_or_None,
-    info_dict_or_None). When with_mmr=False the rankedkings call is skipped
-    entirely — useful for throttled refreshes where we still want fresh
-    last_played_at / level / flex stats from deeplol."""
+    """Fetch deeplol info (always) + optionally MMR for every queue in
+    QUEUE_TYPES. Returns (mmr_results_dict, info_dict_or_None) where
+    mmr_results_dict is {queue_type: MMRResult} — empty if MMR was skipped.
+    When with_mmr=False the rankedkings calls are skipped entirely."""
     async def go():
         async with (
             httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=30.0) as mmr_client,
@@ -145,13 +158,21 @@ def fetch_one_sync(summoner: dict, with_mmr: bool = True):
             stats_task = asyncio.create_task(fetch_flex_stats(summoner, client=dl_client))
             if not with_mmr:
                 stats = await stats_task
-                return None, stats
-            mmr_task = asyncio.create_task(
-                fetch_mmr_with_fallback(
-                    summoner, rk_client=mmr_client, blitz_client=blitz_client
+                return {}, stats
+            mmr_tasks = {
+                q: asyncio.create_task(
+                    fetch_mmr_with_fallback(
+                        summoner,
+                        rk_client=mmr_client,
+                        blitz_client=blitz_client,
+                        queue_type=q,
+                    )
                 )
-            )
-            return await asyncio.gather(mmr_task, stats_task)
+                for q in QUEUE_TYPES
+            }
+            stats = await stats_task
+            mmr_results = {q: await t for q, t in mmr_tasks.items()}
+            return mmr_results, stats
     return asyncio.run(go())
 
 
@@ -189,19 +210,23 @@ def update_deeplol_stats(summoner: dict, info: dict | None) -> None:
     save_deeplol_stats(data)
 
 
-def record_if_ok(summoner: dict, result, stats=None) -> None:
-    """Persist MMR (CSV) and deeplol info (JSON). `result` may be None when
-    the MMR fetch was skipped by the throttle — only the deeplol entry is
-    updated in that case."""
-    if result is not None and result.ok and result.mmr is not None:
+def record_if_ok(summoner: dict, mmr_results, stats=None) -> None:
+    """Persist MMR (CSV, one row per queue) and deeplol info (JSON).
+    `mmr_results` is a dict {queue_type: MMRResult} or {} when MMR was
+    skipped by the throttle — the deeplol entry is still updated in that case."""
+    ts = now_kst()
+    for queue_type, result in (mmr_results or {}).items():
+        if result is None or not result.ok or result.mmr is None:
+            continue
         append_record(
             history_path(),
             summoner,
             result.mmr,
-            now_kst(),
+            ts,
             rank=result.rank,
             actual_mmr=result.actual_mmr,
             actual_rank=result.actual_rank,
+            queue_type=queue_type,
         )
     update_deeplol_stats(summoner, stats)
 
@@ -222,51 +247,68 @@ def parse_history_for_chart(rows: list[dict]) -> tuple[list[str], list[int]]:
 
 def render_combined_chart(
     summoners: list[dict],
-    grouped: dict[str, list[dict]],
+    grouped_q: dict[tuple[str, str], list[dict]],
     x_range: tuple[str, str] | None = None,
     color_map: dict[str, str] | None = None,
 ):
+    """Combined chart with one trace per (summoner, queue). Same color per
+    summoner; dash style distinguishes queues (solid = Solo, dashed = Flex).
+    Legend groups by summoner so the two queue entries sit together."""
     fig = go.Figure()
 
-    def _latest_mmr(s: dict) -> int:
-        rows = grouped.get(f"{s['name']}#{s['tag']}", [])
-        for r in reversed(rows):
-            raw = (r.get("mmr") or "").strip()
-            if raw:
-                try:
-                    return int(raw)
-                except ValueError:
-                    continue
-        return -1
+    def _latest_any_queue(s: dict) -> int:
+        key = f"{s['name']}#{s['tag']}"
+        best = -1
+        for q in QUEUE_TYPES:
+            for r in reversed(grouped_q.get((key, q), [])):
+                raw = (r.get("mmr") or "").strip()
+                if raw:
+                    try:
+                        best = max(best, int(raw))
+                    except ValueError:
+                        continue
+                    break
+        return best
 
-    # Stable index preserved so palette lookups still match the original
-    # config order if the caller didn't supply color_map.
     sorted_summoners = sorted(
         enumerate(summoners),
-        key=lambda pair: _latest_mmr(pair[1]),
+        key=lambda pair: _latest_any_queue(pair[1]),
         reverse=True,
     )
     for i, s in sorted_summoners:
         key = f"{s['name']}#{s['tag']}"
-        xs, ys = parse_history_for_chart(grouped.get(key, []))
         c = (color_map or {}).get(key) or color_for(i)
-        fig.add_trace(
-            go.Scatter(
-                x=xs,
-                y=ys,
-                mode="lines+markers",
-                name=key,
-                line=dict(color=c, width=2),
-                marker=dict(size=8, color=c, line=dict(color="#0f1419", width=1)),
-                hovertemplate="%{x}<br>%{y} MMR<extra>" + key + "</extra>",
+        for q in QUEUE_TYPES:
+            rows = grouped_q.get((key, q), [])
+            if not rows:
+                continue
+            xs, ys = parse_history_for_chart(rows)
+            if not xs:
+                continue
+            trace_name = f"{key} ({QUEUE_LABEL[q]})"
+            fig.add_trace(
+                go.Scatter(
+                    x=xs,
+                    y=ys,
+                    mode="lines+markers",
+                    name=trace_name,
+                    legendgroup=key,
+                    line=dict(color=c, width=2, dash=QUEUE_DASH[q]),
+                    marker=dict(
+                        size=7,
+                        color=c,
+                        symbol="circle" if q == "Ranked Solo" else "diamond",
+                        line=dict(color="#0f1419", width=1),
+                    ),
+                    hovertemplate="%{x}<br>%{y} MMR<extra>" + trace_name + "</extra>",
+                )
             )
-        )
     xaxis_kwargs: dict = {"title": ""}
     if x_range is not None:
         xaxis_kwargs["range"] = list(x_range)
     fig.update_layout(
         template="plotly_dark",
-        height=420,
+        height=480,
         margin=dict(l=40, r=40, t=20, b=40),
         xaxis=xaxis_kwargs,
         yaxis=dict(
@@ -282,13 +324,25 @@ def render_combined_chart(
                 gridwidth=1,
             ),
         ),
-        legend=dict(orientation="v", x=1.02, xanchor="left", y=1, yanchor="top"),
+        legend=dict(
+            orientation="v",
+            x=1.02,
+            xanchor="left",
+            y=1,
+            yanchor="top",
+            groupclick="togglegroup",
+        ),
         hovermode="closest",
     )
     return fig
 
 
-def render_sparkline(rows: list[dict], color: str):
+def render_sparkline(
+    rows: list[dict],
+    color: str,
+    dash: str = "solid",
+    height: int = 70,
+):
     xs, ys = parse_history_for_chart(rows)
     fig = go.Figure()
     fig.add_trace(
@@ -296,7 +350,7 @@ def render_sparkline(rows: list[dict], color: str):
             x=xs or [0],
             y=ys or [0],
             mode="lines+markers",
-            line=dict(color=color, width=2),
+            line=dict(color=color, width=2, dash=dash),
             marker=dict(size=4, color=color, line=dict(color="#0f1419", width=1)),
             fill="tozeroy" if ys else None,
             fillcolor=with_alpha(color, 0.2) if ys else None,
@@ -326,7 +380,7 @@ def render_sparkline(rows: list[dict], color: str):
 
     fig.update_layout(
         template="plotly_dark",
-        height=80,
+        height=height,
         margin=dict(l=4, r=4, t=10, b=10),
         showlegend=False,
         xaxis=dict(visible=False),
@@ -339,6 +393,26 @@ def render_sparkline(rows: list[dict], color: str):
         annotations=annotations,
     )
     return fig
+
+
+def _compat_queues(entry: dict) -> dict:
+    """Return the `queues` sub-dict, synthesizing one from legacy top-level
+    flex fields so old gist entries still render while in transition."""
+    queues = entry.get("queues")
+    if isinstance(queues, dict):
+        return queues
+    if entry.get("games"):
+        return {
+            "Ranked Flex": {
+                k: entry[k]
+                for k in (
+                    "games", "wins", "losses", "winrate",
+                    "avg_kills", "avg_deaths", "avg_assists", "kda",
+                )
+                if k in entry
+            }
+        }
+    return {}
 
 
 def format_seconds(s: float) -> str:
@@ -410,19 +484,32 @@ elif not _hydrate_status.get("history_loaded"):
 summoners = get_summoners()
 hist_rows = read_history(history_path())
 grouped = group_by_summoner(hist_rows)
+grouped_by_queue = group_by_summoner_queue(hist_rows)
 deeplol_all = load_deeplol_stats()
 
 
+def _latest_mmr_in_queue(key: str, queue: str) -> int:
+    """Latest recorded MMR for a (summoner, queue) pair. -1 if none."""
+    for r in reversed(grouped_by_queue.get((key, queue), [])):
+        raw = (r.get("mmr") or "").strip()
+        if raw:
+            try:
+                return int(raw)
+            except ValueError:
+                continue
+    return -1
+
+
 def _last_mmr(s: dict) -> int:
-    """Latest recorded MMR for sorting; missing data sorts last."""
-    rows = grouped.get(f"{s['name']}#{s['tag']}", [])
-    if not rows:
-        return -1
-    raw = (rows[-1].get("mmr") or "").strip()
-    try:
-        return int(raw)
-    except ValueError:
-        return -1
+    """Max latest MMR across all queues, for sorting cards. -1 when a
+    summoner has no history in either queue."""
+    key = f"{s['name']}#{s['tag']}"
+    best = -1
+    for q in QUEUE_TYPES:
+        v = _latest_mmr_in_queue(key, q)
+        if v > best:
+            best = v
+    return best
 
 
 # Group summoners by owner; within each owner sort by MMR desc.
@@ -503,12 +590,13 @@ for _k, _fresh in _fresh_deeplol.items():
     # matches (deeplol sometimes serves an empty match list for a few seconds).
     if "last_played_at" not in _fresh and _existing.get("last_played_at"):
         _merged["last_played_at"] = _existing["last_played_at"]
-    # Same defensive merge for flex aggregate fields — don't blank them out.
-    if "games" not in _fresh:
-        for _flex_key in ("games", "wins", "losses", "winrate",
-                          "avg_kills", "avg_deaths", "avg_assists", "kda"):
-            if _flex_key in _existing:
-                _merged.setdefault(_flex_key, _existing[_flex_key])
+    # Per-queue KDA merge: union across queues so dropping one queue in a
+    # fetch doesn't clobber the other's cached stats.
+    if "queues" in _fresh or "queues" in _existing:
+        _merged["queues"] = {
+            **(_existing.get("queues") or {}),
+            **(_fresh.get("queues") or {}),
+        }
     deeplol_all[_k] = _merged
 
 # Build (puu_id, region) pairs for summoners that have a cached puu_id.
@@ -538,7 +626,7 @@ with header_left:
         latest = max(r["timestamp"] for r in hist_rows)
         st.caption(
             f"Last update: {_fmt_ts(latest)} (KST)  ·  "
-            f"예상 ~{format_seconds(len(summoners) * 5)}"
+            f"예상 ~{format_seconds(len(summoners) * 7)} (솔로+자유)"
         )
     else:
         st.caption("No data yet")
@@ -589,22 +677,27 @@ if refresh_all_clicked:
     progress = st.progress(0.0, text="Refreshing...")
     status = st.empty()
     start = time.time()
-    ok_n = fail_n = skip_n = 0
+    ok_n = partial_n = fail_n = skip_n = 0
     total = len(summoners)
     skipped_set = {f"{s['name']}#{s['tag']}" for s, _ in skipped}
     for i, s in enumerate(summoners):
         key = f"{s['name']}#{s['tag']}"
         is_throttled = key in skipped_set
         # Throttled summoners still get a deeplol-only fetch so level /
-        # last_played_at update — only the rankedkings MMR call is skipped.
-        result, stats = fetch_one_sync(s, with_mmr=not is_throttled)
-        record_if_ok(s, result, stats)
+        # last_played_at update — only the rankedkings MMR calls are skipped.
+        mmr_results, stats = fetch_one_sync(s, with_mmr=not is_throttled)
+        record_if_ok(s, mmr_results, stats)
         if is_throttled:
             skip_n += 1
-        elif result and result.ok:
-            ok_n += 1
         else:
-            fail_n += 1
+            n_ok = sum(1 for r in mmr_results.values() if r and r.ok)
+            n_total = len(mmr_results)
+            if n_ok == n_total and n_total > 0:
+                ok_n += 1
+            elif n_ok > 0:
+                partial_n += 1
+            else:
+                fail_n += 1
         elapsed = time.time() - start
         suffix = " (deeplol only)" if is_throttled else ""
         progress.progress(
@@ -615,12 +708,14 @@ if refresh_all_clicked:
     status.empty()
     elapsed = time.time() - start
     parts = [f"{ok_n} ok"]
+    if partial_n:
+        parts.append(f"{partial_n} partial")
     if fail_n:
         parts.append(f"{fail_n} failed")
     if skip_n:
         parts.append(f"{skip_n} deeplol-only")
     msg = f"Refresh complete ({format_seconds(elapsed)}): " + ", ".join(parts)
-    (st.success if fail_n == 0 else st.warning)(msg)
+    (st.success if fail_n == 0 and partial_n == 0 else st.warning)(msg)
     pushed, reason = push_state_to_gist()
     if not pushed:
         st.error(
@@ -666,7 +761,9 @@ def _filter_by_range(rows: list[dict], days: int | None) -> list[dict]:
     return in_range
 
 
-grouped_for_chart = {k: _filter_by_range(v, range_days) for k, v in grouped.items()}
+grouped_q_for_chart = {
+    k: _filter_by_range(v, range_days) for k, v in grouped_by_queue.items()
+}
 chart_x_range: tuple[str, str] | None = None
 if range_days is not None:
     _now = now_kst()
@@ -677,18 +774,160 @@ if range_days is not None:
 st.plotly_chart(
     render_combined_chart(
         summoners,
-        grouped_for_chart,
+        grouped_q_for_chart,
         x_range=chart_x_range,
         color_map=color_by_key,
     ),
     use_container_width=True,
 )
+st.caption("실선 = 솔로랭크 · 점선 = 자유랭크 (범례를 클릭하면 같은 색 두 큐가 함께 토글됩니다)")
+
+def _render_queue_section(
+    queue_type: str,
+    queue_rows: list[dict],
+    card_color: str,
+    queue_kda: dict | None,
+    idx: int,
+    card_key: str,
+):
+    """Render a single queue's slice of a summoner card: MMR big number,
+    delta, rank, actual rank, sparkline, KDA line."""
+    label = QUEUE_LABEL[queue_type]
+    dash = QUEUE_DASH[queue_type]
+    last = queue_rows[-1] if queue_rows else None
+
+    st.markdown(
+        f"<div style='font-size:10px;color:#8a96a8;letter-spacing:0.08em;"
+        f"text-transform:uppercase;margin-bottom:2px;'>{label}</div>",
+        unsafe_allow_html=True,
+    )
+
+    if last and last.get("mmr", "").strip():
+        # Health (mmr - actual_mmr)
+        health_html = ""
+        try:
+            mmr_n = int(last["mmr"])
+            actual_n = int(last.get("actual_mmr", "").strip())
+            diff = mmr_n - actual_n
+            color = "#10b981" if diff >= 0 else "#ef4444"
+            sign = "+" if diff >= 0 else ""
+            health_html = (
+                f"<span style='font-size:12px;color:{color};"
+                f"font-weight:600;margin-left:4px;'>"
+                f"({sign}{diff})</span>"
+            )
+        except (ValueError, AttributeError):
+            pass
+
+        # Delta against latest different MMR for this queue.
+        delta_html = ""
+        try:
+            cur_mmr = int(last["mmr"])
+            prev_mmr = None
+            prev_ts = None
+            for r in reversed(queue_rows[:-1]):
+                raw = (r.get("mmr") or "").strip()
+                if not raw:
+                    continue
+                try:
+                    v = int(raw)
+                except ValueError:
+                    continue
+                if v != cur_mmr:
+                    prev_mmr = v
+                    prev_ts = r.get("timestamp")
+                    break
+            if prev_mmr is not None:
+                d = cur_mmr - prev_mmr
+                arrow = "▲" if d > 0 else "▼"
+                dc = "#10b981" if d > 0 else "#ef4444"
+                sgn = "+" if d > 0 else ""
+                title = (
+                    f"directly previous {prev_mmr} at {prev_ts}"
+                    if prev_ts else ""
+                )
+                delta_html = (
+                    f"<span title='{title}' "
+                    f"style='font-size:11px;color:{dc};font-weight:600;"
+                    f"margin-left:4px;'>{arrow}{sgn}{d}</span>"
+                )
+        except (ValueError, AttributeError, KeyError):
+            pass
+
+        st.markdown(
+            f"<div style='line-height:1;margin-bottom:2px;'>"
+            f"<span style='font-size:24px;font-weight:700;color:{card_color};'>"
+            f"{last['mmr']}</span>"
+            f"{health_html}{delta_html}"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
+        if last.get("rank"):
+            st.markdown(
+                f"<div style='font-size:11px;color:#a0acbf;line-height:1.2;'>"
+                f"{last['rank']}</div>",
+                unsafe_allow_html=True,
+            )
+
+        if last.get("actual_mmr", "").strip() and last.get("actual_rank", "").strip():
+            st.markdown(
+                f"<div style='font-size:13px;color:#f1f5f9;"
+                f"font-weight:700;line-height:1.3;margin-top:3px;'>"
+                f"<span style='font-size:9px;color:#8a96a8;"
+                f"font-weight:500;letter-spacing:0.04em;"
+                f"text-transform:uppercase;margin-right:3px;'>actual</span>"
+                f"<span>{last['actual_mmr']}</span>"
+                f"<span style='color:#8a96a8;font-weight:400;'> · </span>"
+                f"<span>{last['actual_rank']}</span>"
+                f"</div>",
+                unsafe_allow_html=True,
+            )
+
+        st.plotly_chart(
+            render_sparkline(queue_rows, card_color, dash=dash, height=60),
+            use_container_width=True,
+            config={"displayModeBar": False},
+            key=f"spark-{idx}-{queue_type}",
+        )
+    else:
+        st.markdown(
+            "<div style='font-size:20px;color:#8a96a8;line-height:1.6;'>—</div>"
+            "<div style='font-size:11px;color:#8a96a8;'>기록 없음</div>",
+            unsafe_allow_html=True,
+        )
+
+    if queue_kda and queue_kda.get("games"):
+        games = queue_kda["games"]
+        wins = queue_kda.get("wins", 0)
+        losses = queue_kda.get("losses", 0)
+        wr = queue_kda.get("winrate", 0)
+        kda = queue_kda.get("kda", 0)
+        wr_color = "#10b981" if wr >= 50 else "#ef4444"
+        kda_color = (
+            "#10b981" if kda >= 2.5
+            else "#ef4444" if kda < 1.5
+            else "#e8eef5"
+        )
+        st.markdown(
+            f"<div style='font-size:10px;color:#a0acbf;line-height:1.35;"
+            f"margin-top:4px;'>"
+            f"<span>{games}전 </span>"
+            f"<span style='color:#10b981;'>{wins}승</span>"
+            f"<span style='color:#ef4444;'>{losses}패</span><br>"
+            f"<span style='color:{wr_color};font-weight:600;'>{wr:.0f}%</span>"
+            f" · "
+            f"<span style='color:{kda_color};font-weight:600;'>{kda:.2f} KDA</span>"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
+
 
 # Per-owner cards — by_owner / ordered_owners / color_by_key already built above.
 for owner in ordered_owners:
     group = by_owner[owner]
     st.markdown(f"##### {owner} ({len(group)})")
-    cols_per_row = 4
+    cols_per_row = 3
     for row_start in range(0, len(group), cols_per_row):
         row = group[row_start : row_start + cols_per_row]
         cols = st.columns(cols_per_row)
@@ -696,10 +935,11 @@ for owner in ordered_owners:
             with col:
                 with st.container(border=True):
                     key = f"{s['name']}#{s['tag']}"
-                    rows = grouped.get(key, [])
-                    last = rows[-1] if rows else None
+                    all_rows = grouped.get(key, [])
+                    last_any = all_rows[-1] if all_rows else None
 
                     info = deeplol_all.get(key) or {}
+                    queues_kda = _compat_queues(info)
                     level = info.get("level")
                     level_badge = (
                         f" <span style='font-size:11px;color:#a0acbf;"
@@ -720,8 +960,6 @@ for owner in ordered_owners:
                         if in_game
                         else ""
                     )
-                    # Only show "last played" when NOT currently in a game —
-                    # the In Game badge already conveys recency.
                     last_played_html = ""
                     if not in_game:
                         rel = relative_time_kor(info.get("last_played_at"))
@@ -738,133 +976,36 @@ for owner in ordered_owners:
                         f"{level_badge}{ingame_badge}{last_played_html}",
                         unsafe_allow_html=True,
                     )
-                    st.caption(f"{s['region']} · {s['queue_type']}")
+                    st.caption(s["region"])
 
-                    if info.get("games"):
-                        wr = info.get("winrate", 0)
-                        kda = info.get("kda", 0)
-                        wr_color = "#10b981" if wr >= 50 else "#ef4444"
-                        kda_color = (
-                            "#10b981" if kda >= 2.5
-                            else "#ef4444" if kda < 1.5
-                            else "#e8eef5"
+                    card_color = color_by_key.get(key, color_for(idx))
+
+                    solo_col, flex_col = st.columns(2)
+                    with solo_col:
+                        _render_queue_section(
+                            "Ranked Solo",
+                            grouped_by_queue.get((key, "Ranked Solo"), []),
+                            card_color,
+                            queues_kda.get("Ranked Solo"),
+                            idx,
+                            key,
                         )
-                        st.markdown(
-                            f"<div style='font-size:11px;color:#a0acbf;line-height:1.4;'>"
-                            f"<span style='opacity:0.7;'>자유 </span>"
-                            f"<span>{info['games']}전 </span>"
-                            f"<span style='color:#10b981;'>{info['wins']}승</span> "
-                            f"<span style='color:#ef4444;'>{info['losses']}패</span>"
-                            f" · <span style='color:{wr_color};font-weight:600;'>{wr:.0f}%</span>"
-                            f" · <span style='color:{kda_color};font-weight:600;'>{kda:.2f} KDA</span>"
-                            f"<br><span style='opacity:0.65;'>"
-                            f"{info['avg_kills']:.1f}/"
-                            f"{info['avg_deaths']:.1f}/"
-                            f"{info['avg_assists']:.1f}"
-                            f"</span>"
-                            f"</div>",
-                            unsafe_allow_html=True,
-                        )
-
-                    if last and last.get("mmr", "").strip():
-                        c1, c2 = st.columns([1, 2])
-                        with c1:
-                            health_html = ""
-                            try:
-                                mmr_n = int(last["mmr"])
-                                actual_n = int(last.get("actual_mmr", "").strip())
-                                diff = mmr_n - actual_n
-                                color = "#10b981" if diff >= 0 else "#ef4444"
-                                sign = "+" if diff >= 0 else ""
-                                health_html = (
-                                    f"<span style='font-size:14px;color:{color};"
-                                    f"font-weight:600;margin-left:6px;'>"
-                                    f"({sign}{diff})</span>"
-                                )
-                            except (ValueError, AttributeError):
-                                pass
-
-                            # Delta against the latest *different* MMR — repeated identical
-                                # refreshes don't reset the indicator, so users see actual
-                                # MMR movement (e.g. ▲ +20) until the next real change.
-                            delta_html = ""
-                            try:
-                                cur_mmr = int(last["mmr"])
-                                prev_mmr = None
-                                prev_ts = None
-                                for r in reversed(rows[:-1]):
-                                    raw = (r.get("mmr") or "").strip()
-                                    if not raw:
-                                        continue
-                                    try:
-                                        v = int(raw)
-                                    except ValueError:
-                                        continue
-                                    if v != cur_mmr:
-                                        prev_mmr = v
-                                        prev_ts = r.get("timestamp")
-                                        break
-                                if prev_mmr is not None:
-                                    d = cur_mmr - prev_mmr
-                                    arrow = "▲" if d > 0 else "▼"
-                                    dc = "#10b981" if d > 0 else "#ef4444"
-                                    sgn = "+" if d > 0 else ""
-                                    title = (
-                                        f"directly previous {prev_mmr} at {prev_ts}"
-                                        if prev_ts else ""
-                                    )
-                                    delta_html = (
-                                        f"<div title='{title}' "
-                                        f"style='font-size:11px;color:{dc};font-weight:600;'>"
-                                        f"{arrow} {sgn}{d}</div>"
-                                    )
-                            except (ValueError, AttributeError, KeyError):
-                                pass
-
-                            card_color = color_by_key.get(key, color_for(idx))
-                            st.markdown(
-                                f"<div style='line-height:1;'>"
-                                f"<span style='font-size:30px;font-weight:700;color:{card_color};'>{last['mmr']}</span>"
-                                f"{health_html}"
-                                f"</div>"
-                                f"{delta_html}",
-                                unsafe_allow_html=True,
-                            )
-                            if last.get("rank"):
-                                st.caption(last["rank"])
-                            if last.get("actual_mmr", "").strip() and last.get("actual_rank", "").strip():
-                                st.markdown(
-                                    f"<div style='font-size:16px;color:#f1f5f9;"
-                                    f"font-weight:700;line-height:1.3;margin-top:4px;'>"
-                                    f"<span style='font-size:11px;color:#8a96a8;"
-                                    f"font-weight:500;letter-spacing:0.04em;"
-                                    f"text-transform:uppercase;margin-right:4px;'>"
-                                    f"actual</span>"
-                                    f"<span>{last['actual_mmr']}</span>"
-                                    f"<span style='color:#8a96a8;font-weight:400;'> · </span>"
-                                    f"<span>{last['actual_rank']}</span>"
-                                    f"</div>",
-                                    unsafe_allow_html=True,
-                                )
-                        with c2:
-                            st.plotly_chart(
-                                render_sparkline(rows, color_by_key.get(key, color_for(idx))),
-                                use_container_width=True,
-                                config={"displayModeBar": False},
-                                key=f"spark-{idx}",
-                            )
-                    else:
-                        st.markdown(
-                            "<div style='font-size:30px;color:#8a96a8;'>—</div>",
-                            unsafe_allow_html=True,
+                    with flex_col:
+                        _render_queue_section(
+                            "Ranked Flex",
+                            grouped_by_queue.get((key, "Ranked Flex"), []),
+                            card_color,
+                            queues_kda.get("Ranked Flex"),
+                            idx,
+                            key,
                         )
 
                     btn_col, time_col = st.columns([1, 1])
                     with btn_col:
                         clicked = st.button("Refresh", key=f"r-{idx}")
                     with time_col:
-                        if last:
-                            st.caption(last["timestamp"])
+                        if last_any:
+                            st.caption(last_any["timestamp"])
 
                     if clicked:
                         age = _last_refresh_age_min(s)
@@ -873,8 +1014,10 @@ for owner in ordered_owners:
                             f"Refreshing {key}..."
                             + (" (deeplol only)" if throttled else "")
                         ):
-                            result, stats = fetch_one_sync(s, with_mmr=not throttled)
-                            record_if_ok(s, result, stats)
+                            mmr_results, stats = fetch_one_sync(
+                                s, with_mmr=not throttled
+                            )
+                            record_if_ok(s, mmr_results, stats)
                             pushed, reason = push_state_to_gist()
                         if not pushed:
                             st.error(f"⚠️ Gist 저장 실패: {reason}")
@@ -883,9 +1026,24 @@ for owner in ordered_owners:
                                 f"MMR은 {age:.1f}분 전 갱신되어 skip — "
                                 f"deeplol 정보(레벨/최근 플레이)만 갱신됨."
                             )
-                        elif result and result.ok:
-                            st.success(f"MMR: {result.mmr}")
                         else:
-                            err = (result and result.error) or "unknown error"
-                            st.error(f"Failed: {err}")
+                            ok_queues = [
+                                QUEUE_LABEL[q]
+                                for q, r in (mmr_results or {}).items()
+                                if r and r.ok
+                            ]
+                            fail_queues = [
+                                QUEUE_LABEL[q]
+                                for q, r in (mmr_results or {}).items()
+                                if not (r and r.ok)
+                            ]
+                            if ok_queues and not fail_queues:
+                                st.success(f"MMR 갱신: {', '.join(ok_queues)}")
+                            elif ok_queues:
+                                st.warning(
+                                    f"일부 갱신: {', '.join(ok_queues)} ok · "
+                                    f"{', '.join(fail_queues)} 실패"
+                                )
+                            else:
+                                st.error("모든 큐 갱신 실패")
                         st.rerun()

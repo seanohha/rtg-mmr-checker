@@ -51,6 +51,7 @@ def append_record(
     rank: str | None = None,
     actual_mmr: int | None = None,
     actual_rank: str | None = None,
+    queue_type: str | None = None,
 ) -> dict:
     ts = (timestamp or datetime.now()).isoformat(timespec="seconds")
     row = {
@@ -58,7 +59,7 @@ def append_record(
         "name": summoner["name"],
         "tag": summoner["tag"],
         "region": summoner["region"],
-        "queue_type": summoner["queue_type"],
+        "queue_type": queue_type or summoner["queue_type"],
         "owner": summoner.get("owner", ""),
         "mmr": str(mmr),
         "rank": rank or "",
@@ -84,6 +85,19 @@ def group_by_summoner(rows: Iterable[dict]) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
     for r in rows:
         key = f"{r['name']}#{r['tag']}"
+        out.setdefault(key, []).append(r)
+    for k in out:
+        out[k].sort(key=lambda r: r["timestamp"])
+    return out
+
+
+def group_by_summoner_queue(rows: Iterable[dict]) -> dict[tuple[str, str], list[dict]]:
+    """Group history rows by (summoner_key, queue_type). The summoner key is
+    'name#tag'; the queue_type is whatever's in the CSV row (e.g.
+    'Ranked Solo' / 'Ranked Flex')."""
+    out: dict[tuple[str, str], list[dict]] = {}
+    for r in rows:
+        key = (f"{r['name']}#{r['tag']}", r.get("queue_type", ""))
         out.setdefault(key, []).append(r)
     for k in out:
         out[k].sort(key=lambda r: r["timestamp"])

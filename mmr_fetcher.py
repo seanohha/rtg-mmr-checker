@@ -59,12 +59,12 @@ def _queue_code(queue_type: str) -> str:
     return QUEUE_MAP.get(key, queue_type.replace(" ", "_").upper())
 
 
-def _build_url(summoner: dict) -> str:
+def _build_url(summoner: dict, queue_type: str | None = None) -> str:
     riot_id = f"{summoner['name']}#{summoner['tag']}"
     return API_URL.format(
         region=summoner["region"],
         riot_id=urllib.parse.quote(riot_id, safe=""),
-        queue=_queue_code(summoner["queue_type"]),
+        queue=_queue_code(queue_type or summoner["queue_type"]),
     )
 
 
@@ -73,11 +73,12 @@ async def fetch_mmr(
     client: httpx.AsyncClient | None = None,
     max_attempts: int = 8,
     poll_delay: float = 3.0,
+    queue_type: str | None = None,
 ) -> MMRResult:
     """Fetch MMR; on HTTP 202 (queued) the API computes asynchronously, so retry."""
     import asyncio
 
-    url = _build_url(summoner)
+    url = _build_url(summoner, queue_type=queue_type)
     own_client = client is None
     if own_client:
         client = httpx.AsyncClient(headers=DEFAULT_HEADERS, timeout=30.0)
@@ -133,20 +134,33 @@ async def fetch_mmr(
             await client.aclose()
 
 
+# Map our queue_type strings → blitz's league_lol dict keys.
+BLITZ_QUEUE_KEY = {
+    "ranked solo": "RANKED_SOLO_5x5",
+    "ranked flex": "RANKED_FLEX_SR",
+}
+
+
 async def fetch_mmr_with_fallback(
     summoner: dict,
     rk_client: httpx.AsyncClient | None = None,
     blitz_client: httpx.AsyncClient | None = None,
     max_attempts: int = 8,
     poll_delay: float = 3.0,
+    queue_type: str | None = None,
 ) -> MMRResult:
     """Try rankedkings first. If it fails (service down / no recent games /
     any other 400), fall back to a blitz.gg-derived numeric MMR from the
-    latest RANKED_FLEX_SR snapshot. The synthesized MMRResult keeps
+    latest snapshot of the matching queue. The synthesized MMRResult keeps
     actual_mmr / actual_rank empty since blitz doesn't compute a distinct
     "actual" — only the current rank."""
+    effective_queue = queue_type or summoner["queue_type"]
     result = await fetch_mmr(
-        summoner, client=rk_client, max_attempts=max_attempts, poll_delay=poll_delay
+        summoner,
+        client=rk_client,
+        max_attempts=max_attempts,
+        poll_delay=poll_delay,
+        queue_type=effective_queue,
     )
     if result.ok:
         return result
@@ -157,13 +171,18 @@ async def fetch_mmr_with_fallback(
     if "http 400" not in err and "empty" not in err and "queued" not in err:
         return result
 
-    from blitz_stats import BLITZ_HEADERS, fetch_blitz_flex_current
+    from blitz_stats import BLITZ_HEADERS, fetch_blitz_rank_current
 
+    blitz_queue_key = BLITZ_QUEUE_KEY.get(
+        effective_queue.strip().lower(), "RANKED_FLEX_SR"
+    )
     own = blitz_client is None
     if own:
         blitz_client = httpx.AsyncClient(headers=BLITZ_HEADERS, timeout=15.0)
     try:
-        blitz = await fetch_blitz_flex_current(summoner, client=blitz_client)
+        blitz = await fetch_blitz_rank_current(
+            summoner, queue_key=blitz_queue_key, client=blitz_client
+        )
     finally:
         if own:
             await blitz_client.aclose()
@@ -182,6 +201,11 @@ async def fetch_mmr_with_fallback(
         lp=blitz["lp"],
         actual_mmr=None,
         actual_rank=None,
-        raw={"source": "blitz", **blitz, "rankedkings_error": result.error},
+        raw={
+            "source": "blitz",
+            "queue_type": effective_queue,
+            **blitz,
+            "rankedkings_error": result.error,
+        },
         error=None,
     )

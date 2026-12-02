@@ -36,7 +36,14 @@ QUEUE_FLEX = "ranked_flex_sr"
 QUEUE_SOLO = "ranked_solo_5x5"
 
 # Riot queue IDs we care about
+QUEUE_ID_SOLO = 420  # 5v5 Ranked Solo/Duo
 QUEUE_ID_FLEX = 440  # 5v5 Ranked Flex SR
+
+# Our public queue_type strings (matching config.json) → Riot queue_id.
+QUEUE_TYPE_TO_ID = {
+    "Ranked Solo": QUEUE_ID_SOLO,
+    "Ranked Flex": QUEUE_ID_FLEX,
+}
 
 
 @dataclass
@@ -100,17 +107,16 @@ async def _fetch_matches(
     return (r.json() or {}).get("match_json_list") or []
 
 
-def _aggregate(matches: list[dict], puuid: str) -> FlexStats | None:
+def _aggregate_for_queue(
+    matches: list[dict], puuid: str, queue_id: int
+) -> FlexStats | None:
     games = wins = 0
     sum_k = sum_d = sum_a = 0
     for m in matches:
         basic = m.get("match_basic_dict") or {}
         if basic.get("is_remake"):
             continue
-        # deeplol's queue_type query param doesn't actually filter, so enforce
-        # Ranked Flex here. Without this, non-flex queues (Swift Play 480,
-        # Solo 420, Normals, ARAM, etc.) would leak into the aggregate.
-        if basic.get("queue_id") != QUEUE_ID_FLEX:
+        if basic.get("queue_id") != queue_id:
             continue
         my = next(
             (p for p in m.get("participants_list") or [] if p.get("puu_id") == puuid),
@@ -139,12 +145,28 @@ def _aggregate(matches: list[dict], puuid: str) -> FlexStats | None:
     )
 
 
+def _aggregate_all_queues(matches: list[dict], puuid: str) -> dict[str, dict]:
+    """Aggregate both solo (420) and flex (440) KDA from a shared match list.
+    Returns {queue_type_name: stats_dict} for every queue that had matches."""
+    out: dict[str, dict] = {}
+    for q_name, q_id in QUEUE_TYPE_TO_ID.items():
+        agg = _aggregate_for_queue(matches, puuid, q_id)
+        if agg is not None:
+            out[q_name] = agg.to_dict()
+    return out
+
+
+# Backward-compat alias: callers that only want the flex aggregate.
+def _aggregate(matches: list[dict], puuid: str) -> FlexStats | None:
+    return _aggregate_for_queue(matches, puuid, QUEUE_ID_FLEX)
+
+
 async def fetch_summoner_info(
     summoner: dict,
     client: httpx.AsyncClient | None = None,
-    count: int = 50,
+    count: int = 80,
 ) -> dict | None:
-    """Composite summoner info: puu_id + flex KDA from deeplol,
+    """Composite summoner info: puu_id + per-queue KDA from deeplol,
     level + last_played from blitz.gg (with deeplol fallback).
 
     Deeplol's `puu_id` stays authoritative because both the /match/matches
@@ -153,10 +175,9 @@ async def fetch_summoner_info(
     blitz returns (e.g. renamed accounts, cache lag). Using blitz's
     puuid for deeplol calls returns empty match lists.
 
-    Blitz is queried in parallel as an overlay for `level` (fresher —
-    e.g. blitz shows Lv.115 while deeplol still caches Lv.103) and
-    `last_played_at` (blitz derives it from Riot's champion-mastery
-    service, which updates promptly at game end).
+    Per-queue KDA lives under `queues` — {"Ranked Solo": {games, wins,
+    losses, winrate, avg_kills/deaths/assists, kda}, "Ranked Flex": {...}}
+    — only queues the summoner actually played show up.
     """
     from blitz_stats import BLITZ_HEADERS, fetch_blitz_basic
 
@@ -186,8 +207,8 @@ async def fetch_summoner_info(
             if "last_played_at" in blitz_basic:
                 out["last_played_at"] = blitz_basic["last_played_at"]
 
-        # Deeplol match list for the recent-flex KDA aggregate + last_played
-        # fallback if blitz didn't have it.
+        # One match-list call covers both queues since the server-side
+        # queue_type filter is a no-op. QUEUE_FLEX just satisfies the param.
         matches = await _fetch_matches(
             puuid, summoner["region"], QUEUE_FLEX, count, client
         )
@@ -205,9 +226,9 @@ async def fetch_summoner_info(
             if deeplol_last is not None:
                 out["last_played_at"] = deeplol_last
 
-        flex = _aggregate(matches, puuid)
-        if flex is not None:
-            out.update(flex.to_dict())
+        queues = _aggregate_all_queues(matches, puuid)
+        if queues:
+            out["queues"] = queues
         return out or None
     except httpx.HTTPError:
         return None

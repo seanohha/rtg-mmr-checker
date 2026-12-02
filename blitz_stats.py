@@ -77,15 +77,14 @@ def format_rank(tier: str | None, division: str | None, lp: int | float | None) 
     return f"{name} {division} ({lp_int} LP)"
 
 
-async def fetch_blitz_flex_current(
-    summoner: dict, client: httpx.AsyncClient | None = None
+async def fetch_blitz_rank_current(
+    summoner: dict,
+    queue_key: str = "RANKED_FLEX_SR",
+    client: httpx.AsyncClient | None = None,
 ) -> dict | None:
-    """Fetch the latest RANKED_FLEX_SR snapshot from blitz.gg and package it
-    like an rankedkings MMR result. Returns:
-
-      {"mmr": int, "rank": str, "tier": str, "division": str, "lp": int,
-       "wins": int, "losses": int} or None if the account has no flex rank.
-
+    """Fetch the latest snapshot for `queue_key` (RANKED_SOLO_5x5 or
+    RANKED_FLEX_SR) from blitz.gg and package it like an rankedkings MMR
+    result. Returns None if the account has no rank in that queue.
     This is the fallback source we use when rankedkings is offline.
     """
     own = client is None
@@ -104,11 +103,9 @@ async def fetch_blitz_flex_current(
         except Exception:
             return None
         league = data.get("league_lol") or {}
-        history = league.get("RANKED_FLEX_SR") or []
+        history = league.get(queue_key) or []
         if not history:
             return None
-        # Blitz returns snapshots newest-first sometimes and oldest-first
-        # other times; pick the one with the largest `timestamp`.
         latest = max(history, key=lambda x: x.get("timestamp", 0))
         tier = latest.get("tier")
         division = latest.get("rank")
@@ -130,6 +127,15 @@ async def fetch_blitz_flex_current(
     finally:
         if own:
             await client.aclose()
+
+
+async def fetch_blitz_flex_current(
+    summoner: dict, client: httpx.AsyncClient | None = None
+) -> dict | None:
+    """Backward-compat alias for the flex-only query."""
+    return await fetch_blitz_rank_current(
+        summoner, queue_key="RANKED_FLEX_SR", client=client
+    )
 
 
 async def fetch_blitz_basic(
