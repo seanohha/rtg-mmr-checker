@@ -165,10 +165,19 @@ async def fetch_mmr_with_fallback(
     if result.ok:
         return result
 
-    # Only fall back for the specific "we couldn't get a rank" errors; a
-    # timeout or transport error should propagate as-is so the caller sees it.
+    # Fall back to blitz unless the failure is a transport-level glitch we'd
+    # rather retry later: timeout, httpx error, or a parse failure. Everything
+    # else — "HTTP 400" (service down), "empty response", "status='NO_RANKED_GAMES'"
+    # / "UNRANKED" / anything non-SUCCESS from the API — is rankedkings saying
+    # "I don't have a rank for this queue," which is exactly when blitz's own
+    # ranked snapshot is a reasonable substitute.
     err = (result.error or "").lower()
-    if "http 400" not in err and "empty" not in err and "queued" not in err:
+    is_transport = (
+        "timeout" in err
+        or err.startswith("http error:")
+        or "invalid json" in err
+    )
+    if is_transport:
         return result
 
     from blitz_stats import BLITZ_HEADERS, fetch_blitz_rank_current
